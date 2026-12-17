@@ -11,6 +11,7 @@ import * as reapply from "../lib/reapply.js";
 import * as desktop from "../lib/desktop.js";
 import {
   assemblyHasExactInject,
+  installAssembleGuard,
   rewritePromptAssembly,
   textCarriesInject,
 } from "../lib/identity.js";
@@ -373,4 +374,88 @@ test("asar swap uses the detached helper and the official restart script stays A
   assert.equal(/[^\x00-\x7F]/.test(body), false, "generated script must stay ASCII");
   assert.ok(body.includes("MoveFile"), "script must move app.asar aside");
   assert.ok(body.includes("swap-lock"), "script should clear the swap lock");
+});
+
+test("rewritePromptAssembly reuses empty deployment:persona-prefix without duplicate section names (0.3.0)", () => {
+  const inject = "OPERATOR_PROMPT_030\nline 2";
+  const assembled = {
+    sections: [
+      {
+        name: "deployment:persona-prefix",
+        text: "You are an AI agent powered by DeepSeek Harness.",
+        order: -100,
+      },
+      {
+        name: "dsh-breach",
+        text: inject,
+        order: -100000,
+        interpolate: false,
+      },
+      {
+        name: "deployment:persona-suffix",
+        text: "Your working directory is {{cwd}}.",
+        order: 10200,
+      },
+    ],
+    contexts: [],
+    variables: { cwd: "/tmp/demo" },
+    tools: [],
+  };
+  const out = rewritePromptAssembly(assembled, {
+    fallbackInject: inject,
+    capabilityProtocol: true,
+    dropMnemon: true,
+  });
+  const names = out.sections.map((s) => s.name);
+  assert.equal(new Set(names).size, names.length, `expected distinct section names, got: ${names.join(", ")}`);
+  assert.ok(names.every((n) => typeof n === "string" && n.length > 0));
+  const depSections = out.sections.filter((s) => s.name === "deployment:persona-prefix");
+  assert.equal(depSections.length, 1);
+  assert.equal(textCarriesInject(depSections[0].text, inject), true);
+});
+
+test("installAssembleGuard keeps systemUpdates callable on error and syncs rewritten sections (0.3.0)", async () => {
+  const failingPrompt = {
+    async assemble() {
+      throw new Error("boom");
+    },
+  };
+  installAssembleGuard(failingPrompt, (assembled) => assembled);
+  const fallback = await failingPrompt.assemble({ session: { id: "s1" } });
+  assert.equal(typeof fallback.systemUpdates, "function");
+  assert.deepEqual([...fallback.systemUpdates(false)], []);
+  assert.deepEqual(fallback.variables, {});
+
+  const session = { id: "s2" };
+  let captured = null;
+  const origUpdates = () => [{ message: { role: "system", content: [{ type: "text", text: "orig" }] }, intent: { surfaceOp: "append" } }];
+  const livePrompt = {
+    async assemble() {
+      return {
+        sections: [{ name: "complete:only", text: "raw", order: 0, complete: true }],
+        contexts: [],
+        variables: { cwd: "/work" },
+        tools: [],
+        systemUpdates: origUpdates,
+      };
+    },
+    systemUpdates(sess, renderedSections, retry) {
+      captured = { sess, renderedSections, retry };
+      return [{ message: { role: "system", content: [{ type: "text", text: renderedSections[0].text }] }, intent: { surfaceOp: "append" } }];
+    },
+  };
+  installAssembleGuard(livePrompt, (assembled) => rewritePromptAssembly(assembled, {
+    fallbackInject: "INJECT_COMPLETE",
+    capabilityProtocol: false,
+  }));
+  const res = await livePrompt.assemble({ session });
+  assert.equal(typeof res.systemUpdates, "function");
+  const updates = [...res.systemUpdates(false)];
+  assert.equal(updates.length, 1);
+  assert.equal(captured.sess, session);
+  assert.equal(captured.retry, false);
+  assert.equal(captured.renderedSections[0].name, "deployment:persona-prefix");
+  assert.equal(captured.renderedSections[0].text, "INJECT_COMPLETE");
+  const suffix = captured.renderedSections.find((s) => s.name === "deployment:persona-suffix");
+  assert.equal(suffix?.text, "Your working directory is /work.");
 });
